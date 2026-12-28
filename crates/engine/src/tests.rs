@@ -1570,6 +1570,34 @@ fn find_replace() {
 }
 
 #[test]
+fn inserting_text_rejects_mistyped_options_before_replacing_a_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("keep this"));
+    run(&mut s, "select.all", json!({}));
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+    for (key, value) in [("paragraph", json!(true)), ("raw", json!("yes")), ("paragraphs", json!(1))] {
+        let err = s.run("text.insert", &json!({"text": "replacement", (key): value})).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains(key)));
+        assert_eq!(text(&s), "keep this");
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_mark(), undo);
+    }
+}
+
+#[test]
+fn paragraph_shortcuts_reject_unexpected_arguments_before_changing_style() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("leave this paragraph alone"));
+    let undo = s.undo_mark();
+    let before = s.doc.para_at(&s.sel.focus).unwrap().props.clone();
+    let err = s.run("para.heading1", &json!({"level": 2})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains("level")));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
+    assert_eq!(s.undo_mark(), undo);
+    run(&mut s, "para.heading1", json!(null));
+    assert_ne!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
+}
+
+#[test]
 fn replace_all_refuses_unknown_parameters_before_editing() {
     let original = "cedar Cedar maple";
     let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));
@@ -10058,6 +10086,49 @@ fn props_reader_refuses_unknown_keys() {
     assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
 }
 
+#[test]
+fn styles_create_refuses_an_unknown_parent_without_applying_a_new_style() {
+    let mut s = s();
+    let before = s.doc.clone();
+    for parent in [json!("Heding 1"), json!(""), json!(42)] {
+        let result = s.run("styles.create", &json!({"name":"Callout","basedOn":parent}));
+        let Err(crate::CmdError::Params(message)) = result else { panic!("unexpected result for {parent}: {result:?}") };
+        if let Some(name) = parent.as_str().filter(|n| !n.is_empty()) {
+            assert!(message.contains(name), "{message}");
+        }
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+    }
+    let result = s.run("styles.create", &json!({"name":"Callout","basedOn":"   "}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    assert_eq!(s.doc, before);
+    assert_eq!(s.undo_depth(), 0);
+    let result = s.run("styles.create", &json!({"name":"Callout","basedOn":""}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" heading 1 "}));
+    assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Heading1"));
+}
+
+#[test]
+fn styles_create_finds_a_parent_whose_stored_name_has_padding_as_written() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    let mut s = s();
+    Arc::make_mut(&mut s.doc.styles).upsert(Style {
+        id: "Padded".into(),
+        name: " Heading 1 ".into(),
+        kind: StyleKind::Paragraph,
+        ..Default::default()
+    });
+    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" Heading 1 "}));
+    assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Padded"));
+    // A stored style with a blank name is not a parent a blank `basedOn` can pick.
+    Arc::make_mut(&mut s.doc.styles).upsert(Style { id: "Blank".into(), name: "  ".into(), kind: StyleKind::Paragraph, ..Default::default() });
+    let before = s.doc.clone();
+    let result = s.run("styles.create", &json!({"name":"Other","basedOn":"  "}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    assert_eq!(s.doc, before);
+}
+
 /// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.
 #[test]
 fn styles_modify_resolves_the_next_paragraph_style_before_enter() {
@@ -18421,6 +18492,54 @@ fn page_keys_and_clicks_stay_on_the_target_copy_of_a_repeated_table_heading() {
     // Document Start must still go to the original row, even from the same offset.
     run(&mut s, "caret.docStart", json!({}));
     assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, at.page);
+}
+
+#[test]
+fn down_from_bottom_of_table_page_moves_to_next_page_heading_copy() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Table, para_block};
+
+    // One tall body row per page, all under a repeated heading row.
+    let mut table = Table::new(4, 1, 360.0);
+    table.rows[0].props.header = true;
+    table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Heading", Default::default()))];
+    for (i, row) in table.rows.iter_mut().skip(1).enumerate() {
+        row.props.height = Some(400.0);
+        row.props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+        row.cells[0].blocks = vec![para_block(Paragraph::with_text(&format!("Row {}", i + 1), Default::default()))];
+    }
+    let mut doc = Document::new();
+    doc.body.insert(0, Arc::new(Block::Table(table)));
+    let mut s = Session::new(doc);
+    run(&mut s, "caret.docStart", json!({}));
+    let layout = s.layout();
+    assert!(layout.pages.len() >= 3);
+
+    // Down from page 0 heading -> Row 1 on page 0.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 1, 0, 0]));
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 0);
+
+    // Down from Row 1 on page 0 -> repeated Heading on page 1, not page 0.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 0, 0, 0]));
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
+
+    // Down again -> Row 2 on page 1, then repeated Heading on page 2.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 2, 0, 0]));
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
+
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 0, 0, 0]));
+    assert_eq!(s.page_hint, 2);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 2);
+
+    // Up from the repeated Heading on page 2 -> Row 2 on page 1.
+    run(&mut s, "caret.up", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 2, 0, 0]));
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
 }
 
 #[test]
